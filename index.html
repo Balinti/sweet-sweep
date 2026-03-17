@@ -1,0 +1,930 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Sweet Sweep - Free HTML5 Game</title>
+<meta name="description" content="Play Sweet Sweep - Tap to position a candy dish and scoop matching colored treats to chain multiplier streaks.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta property="og:title" content="Sweet Sweep - Free HTML5 Game">
+<meta property="og:description" content="Tap to cycle your candy dish, catch matching treats, build streaks. How high can you score?">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/sweet-sweep/">
+<meta name="theme-color" content="#1a0a2e">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Sweet Sweep - Free HTML5 Game">
+<meta name="twitter:description" content="Tap to cycle your candy dish and catch matching treats!">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #0d0018;
+    display: flex; align-items: center; justify-content: center;
+    font-family: 'Segoe UI', Arial, sans-serif;
+    overflow: hidden;
+    touch-action: none;
+  }
+  #wrap {
+    position: relative;
+    width: 420px; max-width: 100vw;
+    height: 750px; max-height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas {
+    display: block;
+    border-radius: 16px;
+    box-shadow: 0 0 60px rgba(200,100,255,0.3);
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+// ── SETUP ──────────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('wrap');
+
+let W, H, DPR;
+function resize() {
+  const wr = wrap.getBoundingClientRect();
+  W = wr.width; H = wr.height;
+  DPR = window.devicePixelRatio || 1;
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  canvas.style.width  = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); if (state !== 'playing') drawStatic(); });
+
+// ── CONSTANTS ──────────────────────────────────────────────────────────────────
+const LANE_COUNT   = 3;
+const CATCH_OFFSET = 120; // px from bottom to catch line
+const DISH_H       = 38;
+const DISH_W       = 78;
+const TREAT_R      = 22;
+
+// Flavor palette: [hue, name]
+const FLAVORS = [
+  [0,   'CHERRY'],
+  [200, 'BLUEBERRY'],
+  [120, 'LIME'],
+  [280, 'GRAPE'],
+  [35,  'CARAMEL'],
+  [180, 'MINT'],
+  [330, 'STRAWBERRY'],
+  [60,  'LEMON'],
+];
+
+// ── STATE ──────────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+
+let score, best, streak, combo, cracks;
+let dishLane, dishAnim; // dishAnim: {t, fromX, toX}
+let treats, particles, popups, sparkles;
+let flavorIdx, catchesThisFlavorCycle, catchesNeeded;
+let bgHue, bgHueTarget;
+let shakeT, shakeAmt;
+let feverMode;
+let frameHue;
+let retryCount;
+let adSlotShown;
+let nextRunCountdown, nextRunCountdownActive;
+let nearBest;
+let dailyBest, dailyBestKey;
+let lastTime, dt;
+let treatSpeed, dualDropScore;
+let flavorWarningT;
+
+function laneX(l) { return W * 0.2 + l * W * 0.3; }
+function catchLineY() { return H - CATCH_OFFSET; }
+
+function initGame() {
+  score    = 0;
+  streak   = 0;
+  combo    = 1;
+  cracks   = 0;
+  dishLane = 1;
+  dishAnim = null;
+  treats   = [];
+  particles = [];
+  popups   = [];
+  sparkles = [];
+  flavorIdx = Math.floor(Math.random() * FLAVORS.length);
+  catchesThisFlavorCycle = 0;
+  catchesNeeded = 7;
+  bgHue    = FLAVORS[flavorIdx][0];
+  bgHueTarget = bgHue;
+  shakeT   = 0; shakeAmt = 0;
+  feverMode = false;
+  frameHue = 0;
+  nearBest = false;
+  flavorWarningT = 0;
+  treatSpeed = 90; // px/s at start
+  dualDropScore = 51;
+  nextRunCountdown = 0;
+  nextRunCountdownActive = false;
+  adSlotShown = false;
+  lastTime = null;
+  dt = 0;
+
+  // Best score
+  best = parseInt(localStorage.getItem('sweetSweepBest') || '0');
+  // Daily best
+  dailyBestKey = 'sweetSweepDaily_' + new Date().toDateString();
+  dailyBest = parseInt(localStorage.getItem(dailyBestKey) || '0');
+}
+
+// ── TREATS ──────────────────────────────────────────────────────────────────────
+let treatTimer = 0;
+let treatInterval = 1.4; // seconds between drops
+
+function randomFlavorExcluding(exclude) {
+  const choices = FLAVORS.filter((_, i) => i !== exclude);
+  return Math.floor(Math.random() * choices.length + (Math.floor(Math.random() * choices.length) >= exclude ? 1 : 0));
+  // simpler:
+}
+function pickFlavorIdx() { return Math.floor(Math.random() * FLAVORS.length); }
+
+function spawnTreat(lane, isDecoy) {
+  const isCurrent = Math.random() < 0.45; // 45% chance treat matches current flavor
+  let fi = isCurrent ? flavorIdx : pickFlavorIdx();
+  let decoy = false;
+  if (score >= 101 && !isCurrent && Math.random() < 0.25) {
+    // decoy: same hue family but shifted
+    decoy = true;
+  }
+  treats.push({
+    lane, fi, decoy,
+    x: laneX(lane),
+    y: -TREAT_R,
+    vy: treatSpeed + (Math.random() * 20 - 10),
+    wobble: Math.random() * Math.PI * 2,
+  });
+}
+
+function spawnWave() {
+  treatInterval = Math.max(0.55, treatInterval - 0.01);
+  if (score >= dualDropScore && Math.random() < 0.45) {
+    // dual drop: two different lanes
+    const l1 = Math.floor(Math.random() * 3);
+    let l2 = (l1 + 1 + Math.floor(Math.random() * 2)) % 3;
+    spawnTreat(l1, false);
+    spawnTreat(l2, false);
+  } else {
+    const activeLanes = score < 21 ? [1, 2] : [0, 1, 2];
+    spawnTreat(activeLanes[Math.floor(Math.random() * activeLanes.length)], false);
+  }
+}
+
+// ── PARTICLES ──────────────────────────────────────────────────────────────────
+function burstParticles(x, y, hue, count) {
+  for (let i = 0; i < count; i++) {
+    const ang = (Math.PI * 2 * i / count) + Math.random() * 0.5;
+    const spd = 80 + Math.random() * 120;
+    particles.push({
+      x, y,
+      vx: Math.cos(ang) * spd,
+      vy: Math.sin(ang) * spd,
+      r: 4 + Math.random() * 5,
+      hue: hue + (Math.random() * 40 - 20),
+      life: 1, decay: 0.9 + Math.random() * 0.8,
+    });
+  }
+}
+
+function addPopup(x, y, text, hue) {
+  popups.push({ x, y, vy: -60, text, hue, life: 1, scale: 0.5, scaleTarget: 1.2 });
+}
+
+function addSparkle(x, y) {
+  for (let i = 0; i < 8; i++) {
+    const ang = Math.PI * 2 * i / 8;
+    sparkles.push({ x, y, ang, r: 0, maxR: 28 + Math.random()*14, life: 1 });
+  }
+}
+
+// ── CRACKS ─────────────────────────────────────────────────────────────────────
+let crackLines = [];
+function addCrack() {
+  cracks++;
+  // Generate fracture line from a random edge
+  const edge = Math.floor(Math.random() * 4);
+  const lines = [];
+  let sx, sy;
+  if (edge === 0) { sx = Math.random()*W; sy = 0; }
+  else if (edge === 1) { sx = W; sy = Math.random()*H; }
+  else if (edge === 2) { sx = Math.random()*W; sy = H; }
+  else { sx = 0; sy = Math.random()*H; }
+  let cx = sx, cy = sy;
+  const steps = 6 + Math.floor(Math.random()*5);
+  for (let i = 0; i < steps; i++) {
+    const nx = cx + (Math.random()*80 - 40);
+    const ny = cy + (Math.random()*80 - 40) + (H/2 - cy) * 0.15;
+    lines.push([cx, cy, nx, ny]);
+    cx = nx; cy = ny;
+  }
+  crackLines.push({ lines, alpha: 1 });
+}
+
+// ── DISH SNAP ──────────────────────────────────────────────────────────────────
+let dishScaleX = 1, dishScaleXTarget = 1;
+function snapDish() {
+  if (state !== 'playing') return;
+  const prev = dishLane;
+  dishLane = (dishLane + 1) % 3;
+  const fromX = laneX(prev);
+  const toX   = laneX(dishLane);
+  dishAnim = { t: 0, fromX, toX };
+  dishScaleX = 1.3; // squash
+}
+
+// ── FLAVOR CHANGE ──────────────────────────────────────────────────────────────
+function changeFlavorIfNeeded() {
+  catchesThisFlavorCycle++;
+  // Warn at catchesNeeded-2
+  if (catchesThisFlavorCycle === catchesNeeded - 2) {
+    flavorWarningT = 2.0;
+  }
+  if (catchesThisFlavorCycle >= catchesNeeded) {
+    catchesThisFlavorCycle = 0;
+    let newIdx;
+    do { newIdx = Math.floor(Math.random() * FLAVORS.length); } while (newIdx === flavorIdx);
+    flavorIdx = newIdx;
+    bgHueTarget = FLAVORS[flavorIdx][0];
+    catchesNeeded = Math.max(4, catchesNeeded - (score > 50 ? 1 : 0));
+    addPopup(W/2, H * 0.35, 'FLAVOR CHANGE!', FLAVORS[flavorIdx][0]);
+  }
+}
+
+// ── UPDATE ──────────────────────────────────────────────────────────────────────
+function update(ts) {
+  if (!lastTime) lastTime = ts;
+  dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+
+  // nextRun countdown (ad slot)
+  if (nextRunCountdownActive) {
+    nextRunCountdown -= dt;
+    if (nextRunCountdown <= 0) {
+      nextRunCountdownActive = false;
+      nextRunCountdown = 0;
+    }
+    return; // don't update game while counting down
+  }
+
+  // bg hue drift
+  let dHue = bgHueTarget - bgHue;
+  if (dHue > 180) dHue -= 360;
+  if (dHue < -180) dHue += 360;
+  bgHue += dHue * dt * (feverMode ? 2.5 : 0.8);
+
+  frameHue = (frameHue + dt * (feverMode ? 120 : 30)) % 360;
+
+  // treat speed ramp
+  treatSpeed = 90 + score * 1.1;
+  if (treatSpeed > 320) treatSpeed = 320;
+
+  // shake
+  if (shakeT > 0) { shakeT -= dt; if (shakeT < 0) shakeT = 0; }
+
+  // dish anim
+  if (dishAnim) {
+    dishAnim.t += dt * 20; // 50ms = 1/20s
+    if (dishAnim.t >= 1) dishAnim = null;
+  }
+  // squash-stretch
+  if (dishScaleX !== 1) {
+    dishScaleX += (1 - dishScaleX) * dt * 18;
+    if (Math.abs(dishScaleX - 1) < 0.01) dishScaleX = 1;
+  }
+
+  // flavor warning
+  if (flavorWarningT > 0) flavorWarningT -= dt;
+
+  // fever
+  feverMode = combo >= 5;
+
+  // nearBest
+  nearBest = score > 0 && best > 0 && score >= best - 10 && score < best;
+
+  // spawn treats
+  treatTimer += dt;
+  if (treatTimer >= treatInterval) {
+    treatTimer = 0;
+    spawnWave();
+  }
+
+  // update treats
+  const catchY = catchLineY();
+  const toRemove = [];
+  for (let i = 0; i < treats.length; i++) {
+    const t = treats[i];
+    t.wobble += dt * 2;
+    t.y += t.vy * dt;
+    t.x = laneX(t.lane) + Math.sin(t.wobble) * 3;
+
+    if (t.y >= catchY - TREAT_R - 10 && t.y <= catchY + TREAT_R + 20) {
+      // in catch zone
+      if (t.lane === dishLane) {
+        // CATCH
+        if (t.fi === flavorIdx && !t.decoy) {
+          // CORRECT
+          score++;
+          streak++;
+          combo = Math.min(8, 1 + Math.floor(streak / 3));
+          const pts = combo;
+          addPopup(t.x, catchY - 30, '+' + pts + (combo > 1 ? ' ×' + combo : ''), FLAVORS[t.fi][0]);
+          burstParticles(t.x, catchY, FLAVORS[t.fi][0], 12 + combo * 2);
+          changeFlavorIfNeeded();
+          if (score % 10 === 0 && score > 0) {
+            addPopup(W/2, H * 0.4, 'LEVEL ' + Math.floor(score/10), frameHue);
+          }
+        } else {
+          // WRONG flavor or decoy
+          streak = 0; combo = 1;
+          addCrack();
+          shakeT = 0.15; shakeAmt = 5;
+          addPopup(t.x, catchY - 30, 'CRACK!', 0);
+          burstParticles(t.x, catchY, 0, 10);
+          if (cracks >= 3) {
+            endGame();
+            toRemove.push(i);
+            continue;
+          }
+        }
+        toRemove.push(i);
+      } else if (Math.abs(t.lane - dishLane) === 1 && Math.abs(t.y - catchY) < 32) {
+        // near miss
+        addSparkle(t.x, catchY);
+        addPopup(t.x, catchY - 50, 'CLOSE!', 60);
+      }
+    }
+    if (t.y > H + TREAT_R * 2) {
+      // passed uncaught — soft penalty
+      if (t.fi === flavorIdx && !t.decoy) {
+        streak = 0; combo = 1;
+      }
+      toRemove.push(i);
+    }
+  }
+  for (let i = toRemove.length - 1; i >= 0; i--) treats.splice(toRemove[i], 1);
+
+  // particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vy += 200 * dt; // gravity
+    p.life -= p.decay * dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  // popups
+  for (let i = popups.length - 1; i >= 0; i--) {
+    const p = popups[i];
+    p.y += p.vy * dt;
+    p.life -= dt * 1.4;
+    p.scale += (p.scaleTarget - p.scale) * dt * 12;
+    if (p.life <= 0) popups.splice(i, 1);
+  }
+
+  // sparkles
+  for (let i = sparkles.length - 1; i >= 0; i--) {
+    const s = sparkles[i];
+    s.r += (s.maxR - s.r) * dt * 8;
+    s.life -= dt * 2.5;
+    if (s.life <= 0) sparkles.splice(i, 1);
+  }
+}
+
+// ── DRAW ────────────────────────────────────────────────────────────────────────
+function drawBg() {
+  const h = bgHue;
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0,   `hsl(${h+20},60%,8%)`);
+  grad.addColorStop(0.5, `hsl(${h},50%,5%)`);
+  grad.addColorStop(1,   `hsl(${h-20},70%,3%)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // lane guides
+  for (let l = 0; l < 3; l++) {
+    const x = laneX(l);
+    const g2 = ctx.createLinearGradient(x, 0, x, H);
+    g2.addColorStop(0, `hsla(${h},60%,60%,0)`);
+    g2.addColorStop(0.5, `hsla(${h},60%,60%,0.07)`);
+    g2.addColorStop(1, `hsla(${h},60%,60%,0)`);
+    ctx.fillStyle = g2;
+    ctx.fillRect(x - 22, 0, 44, H);
+  }
+}
+
+function drawCrackLines() {
+  crackLines.forEach(c => {
+    ctx.save();
+    ctx.strokeStyle = `rgba(255,60,60,${0.85 * c.alpha})`;
+    ctx.lineWidth = 2.5;
+    ctx.shadowColor = 'rgba(255,0,0,0.5)';
+    ctx.shadowBlur = 6;
+    c.lines.forEach(([x1,y1,x2,y2]) => {
+      ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+    });
+    ctx.restore();
+  });
+}
+
+function drawTreats() {
+  treats.forEach(t => {
+    const hue = FLAVORS[t.fi][0];
+    ctx.save();
+    ctx.translate(t.x, t.y);
+
+    // decoy shimmer
+    if (t.decoy) {
+      ctx.save();
+      ctx.globalAlpha = 0.35 + 0.15 * Math.sin(Date.now() * 0.008);
+      ctx.beginPath(); ctx.arc(0, 0, TREAT_R + 6, 0, Math.PI*2);
+      ctx.strokeStyle = `hsl(${hue+60},100%,70%)`;
+      ctx.lineWidth = 2; ctx.stroke();
+      ctx.restore();
+    }
+
+    // candy body
+    const g = ctx.createRadialGradient(-6, -8, 2, 0, 0, TREAT_R);
+    g.addColorStop(0, `hsl(${hue},100%,85%)`);
+    g.addColorStop(0.5, `hsl(${hue},90%,60%)`);
+    g.addColorStop(1, `hsl(${hue},80%,35%)`);
+    ctx.beginPath(); ctx.arc(0, 0, TREAT_R, 0, Math.PI*2);
+    ctx.fillStyle = g;
+    ctx.shadowColor = `hsl(${hue},100%,60%)`;
+    ctx.shadowBlur = 14;
+    ctx.fill();
+
+    // shine
+    ctx.beginPath(); ctx.ellipse(-5, -7, 8, 5, -0.5, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(255,255,255,0.5)'; ctx.fill();
+
+    // swirl
+    ctx.strokeStyle = `hsla(${hue+30},100%,90%,0.6)`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let a = 0; a < Math.PI * 1.5; a += 0.1) {
+      const r = a * 4;
+      const px = Math.cos(a) * r, py = Math.sin(a) * r;
+      if (a === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+
+    ctx.restore();
+  });
+}
+
+function getDishX() {
+  if (!dishAnim) return laneX(dishLane);
+  const t = Math.min(dishAnim.t, 1);
+  const ease = t < 0.5 ? 2*t*t : -1+(4-2*t)*t;
+  return dishAnim.fromX + (dishAnim.toX - dishAnim.fromX) * ease;
+}
+
+function drawDish() {
+  const x = getDishX();
+  const y = catchLineY();
+  const fl = FLAVORS[flavorIdx][0];
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(dishScaleX, 2 - dishScaleX);
+
+  // fever glow ring
+  if (feverMode) {
+    ctx.beginPath(); ctx.arc(0, 0, DISH_W/2 + 10, 0, Math.PI*2);
+    ctx.strokeStyle = `hsl(${frameHue},100%,65%)`;
+    ctx.lineWidth = 3 + 2*Math.sin(Date.now()*0.008);
+    ctx.shadowColor = `hsl(${frameHue},100%,65%)`;
+    ctx.shadowBlur = 12;
+    ctx.stroke();
+  } else if (combo >= 3) {
+    ctx.beginPath(); ctx.arc(0, 0, DISH_W/2 + 8, 0, Math.PI*2);
+    ctx.strokeStyle = `hsla(${fl},100%,65%,${0.5+0.3*Math.sin(Date.now()*0.005)})`;
+    ctx.lineWidth = 2.5; ctx.stroke();
+  }
+
+  // dish body
+  ctx.beginPath();
+  ctx.moveTo(-DISH_W/2, 0);
+  ctx.bezierCurveTo(-DISH_W/2, DISH_H, DISH_W/2, DISH_H, DISH_W/2, 0);
+  ctx.closePath();
+  const dg = ctx.createLinearGradient(0, 0, 0, DISH_H);
+  dg.addColorStop(0, `hsl(${fl},70%,65%)`);
+  dg.addColorStop(1, `hsl(${fl},60%,35%)`);
+  ctx.fillStyle = dg;
+  ctx.shadowColor = `hsl(${fl},100%,65%)`;
+  ctx.shadowBlur = 20;
+  ctx.fill();
+
+  // rim
+  ctx.beginPath();
+  ctx.moveTo(-DISH_W/2 - 4, -2);
+  ctx.lineTo(DISH_W/2 + 4, -2);
+  ctx.lineWidth = 6; ctx.lineCap = 'round';
+  ctx.strokeStyle = `hsl(${fl},80%,75%)`;
+  ctx.shadowBlur = 8;
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawFlavorIndicator() {
+  const fl = FLAVORS[flavorIdx];
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  // label
+  ctx.font = 'bold 13px Segoe UI';
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillText('TARGET FLAVOR', W/2, 52);
+
+  // flavor name
+  const pulse = 1 + 0.06 * Math.sin(Date.now() * 0.004);
+  ctx.save();
+  ctx.translate(W/2, 82);
+  ctx.scale(pulse, pulse);
+  ctx.font = 'bold 26px Segoe UI';
+  ctx.fillStyle = `hsl(${fl[0]},100%,70%)`;
+  ctx.shadowColor = `hsl(${fl[0]},100%,60%)`;
+  ctx.shadowBlur = 16;
+  ctx.fillText(fl[1], 0, 0);
+  ctx.restore();
+
+  // flavor swatch
+  const g = ctx.createRadialGradient(W/2 - 6, 100, 2, W/2, 108, 16);
+  g.addColorStop(0, `hsl(${fl[0]},100%,85%)`);
+  g.addColorStop(1, `hsl(${fl[0]},80%,45%)`);
+  ctx.beginPath(); ctx.arc(W/2, 110, 16, 0, Math.PI*2);
+  ctx.fillStyle = g;
+  ctx.shadowColor = `hsl(${fl[0]},100%,60%)`;
+  ctx.shadowBlur = 12;
+  ctx.fill();
+
+  // warning
+  if (flavorWarningT > 0) {
+    const alpha = Math.min(1, flavorWarningT);
+    ctx.font = 'bold 14px Segoe UI';
+    ctx.fillStyle = `rgba(255,220,80,${alpha})`;
+    ctx.shadowColor = 'rgba(255,200,0,0.8)';
+    ctx.shadowBlur = 8;
+    ctx.fillText('⚠ FLAVOR CHANGE SOON', W/2, 140);
+  }
+
+  ctx.restore();
+}
+
+function drawHUD() {
+  ctx.save();
+
+  // cracks indicator
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.arc(24 + i * 28, 26, 9, 0, Math.PI*2);
+    if (i < cracks) {
+      ctx.fillStyle = '#ff3030';
+      ctx.shadowColor = '#ff0000';
+      ctx.shadowBlur = 10;
+    } else {
+      ctx.fillStyle = 'rgba(255,255,255,0.15)';
+      ctx.shadowBlur = 0;
+    }
+    ctx.fill();
+    ctx.strokeStyle = i < cracks ? '#ff6060' : 'rgba(255,255,255,0.3)';
+    ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.font = '10px Segoe UI';
+  ctx.textAlign = 'left';
+  ctx.fillText('CRACKS', 10, 46);
+
+  // score
+  ctx.textAlign = 'right';
+  ctx.font = 'bold 32px Segoe UI';
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = `hsl(${frameHue},100%,70%)`;
+  ctx.shadowBlur = 8;
+  ctx.fillText(score, W - 16, 38);
+
+  // best
+  ctx.font = '12px Segoe UI';
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.shadowBlur = 0;
+  ctx.fillText('BEST ' + best, W - 16, 56);
+
+  // near best warning
+  if (nearBest) {
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 13px Segoe UI';
+    ctx.fillStyle = `hsl(60,100%,70%)`;
+    ctx.shadowColor = 'rgba(255,220,0,0.8)';
+    ctx.shadowBlur = 8;
+    ctx.fillText(`PB: ${best} — YOU'RE CLOSE!`, W/2, H - CATCH_OFFSET - 50);
+  }
+
+  // combo
+  if (combo > 1) {
+    ctx.textAlign = 'center';
+    ctx.font = `bold ${20 + combo*2}px Segoe UI`;
+    ctx.fillStyle = `hsl(${frameHue},100%,65%)`;
+    ctx.shadowColor = `hsl(${frameHue},100%,50%)`;
+    ctx.shadowBlur = 12;
+    ctx.fillText('×' + combo, W/2, H - CATCH_OFFSET - 28);
+  }
+
+  // daily best
+  ctx.textAlign = 'left';
+  ctx.font = '11px Segoe UI';
+  ctx.fillStyle = 'rgba(255,255,255,0.3)';
+  ctx.shadowBlur = 0;
+  ctx.fillText('TODAY ' + dailyBest, 10, H - 14);
+
+  // FEVER mode label
+  if (feverMode) {
+    const ft = (Date.now() % 600) / 600;
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 18px Segoe UI';
+    ctx.fillStyle = `hsl(${frameHue},100%,65%)`;
+    ctx.shadowColor = `hsl(${frameHue+60},100%,60%)`;
+    ctx.shadowBlur = 16;
+    ctx.globalAlpha = 0.8 + 0.2 * Math.sin(ft * Math.PI * 2);
+    ctx.fillText('★ FEVER MODE ★', W/2, H/2 - 60);
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI*2);
+    ctx.fillStyle = `hsl(${p.hue},100%,65%)`;
+    ctx.fill();
+    ctx.restore();
+  });
+}
+
+function drawPopups() {
+  popups.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.translate(p.x, p.y);
+    ctx.scale(p.scale, p.scale);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 22px Segoe UI';
+    ctx.fillStyle = `hsl(${p.hue},100%,70%)`;
+    ctx.shadowColor = `hsl(${p.hue},100%,50%)`;
+    ctx.shadowBlur = 10;
+    ctx.fillText(p.text, 0, 0);
+    ctx.restore();
+  });
+}
+
+function drawSparkles() {
+  sparkles.forEach(s => {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, s.life);
+    ctx.translate(s.x + Math.cos(s.ang) * s.r, s.y + Math.sin(s.ang) * s.r);
+    ctx.beginPath(); ctx.arc(0, 0, 3, 0, Math.PI*2);
+    ctx.fillStyle = `hsl(60,100%,85%)`;
+    ctx.fill();
+    ctx.restore();
+  });
+}
+
+function drawCatchLine() {
+  const y = catchLineY();
+  ctx.save();
+  ctx.strokeStyle = `hsla(${frameHue},80%,70%,0.25)`;
+  ctx.lineWidth = 1;
+  ctx.setLineDash([8, 6]);
+  ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawShake() {
+  if (shakeT > 0) {
+    const sx = (Math.random()-0.5) * shakeAmt * 2;
+    const sy = (Math.random()-0.5) * shakeAmt * 2;
+    ctx.translate(sx, sy);
+  }
+}
+
+// ── SCREENS ────────────────────────────────────────────────────────────────────
+function drawStart() {
+  drawBg();
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  // title
+  ctx.font = 'bold 52px Segoe UI';
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = `hsl(300,100%,70%)`;
+  ctx.shadowBlur = 24;
+  ctx.fillText('🍬', W/2, H/2 - 90);
+
+  ctx.font = 'bold 44px Segoe UI';
+  const tg = ctx.createLinearGradient(W/2-110, 0, W/2+110, 0);
+  tg.addColorStop(0, `hsl(300,100%,70%)`);
+  tg.addColorStop(0.5, `hsl(30,100%,70%)`);
+  tg.addColorStop(1, `hsl(180,100%,70%)`);
+  ctx.fillStyle = tg;
+  ctx.fillText('Sweet Sweep', W/2, H/2 - 30);
+
+  ctx.font = '18px Segoe UI';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.shadowBlur = 0;
+  ctx.fillText('Tap to cycle your dish', W/2, H/2 + 20);
+  ctx.fillText('Catch matching treats!', W/2, H/2 + 46);
+
+  // tap to start
+  const pulse = 0.85 + 0.15 * Math.sin(Date.now() * 0.003);
+  ctx.globalAlpha = pulse;
+  ctx.font = 'bold 22px Segoe UI';
+  ctx.fillStyle = `hsl(${frameHue},100%,70%)`;
+  ctx.shadowColor = `hsl(${frameHue},100%,50%)`;
+  ctx.shadowBlur = 14;
+  ctx.fillText('TAP TO START', W/2, H/2 + 110);
+
+  if (best > 0) {
+    ctx.globalAlpha = 0.5;
+    ctx.font = '14px Segoe UI';
+    ctx.fillStyle = '#fff';
+    ctx.shadowBlur = 0;
+    ctx.fillText('Best: ' + best, W/2, H/2 + 150);
+  }
+
+  ctx.restore();
+}
+
+function drawGameOver() {
+  drawBg();
+  drawCrackLines();
+  drawParticles();
+
+  ctx.save();
+
+  // crack explosion overlay
+  ctx.globalAlpha = 0.08;
+  ctx.fillStyle = 'rgba(255,0,0,1)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = 1;
+
+  ctx.textAlign = 'center';
+
+  ctx.font = 'bold 42px Segoe UI';
+  ctx.fillStyle = '#ff4040';
+  ctx.shadowColor = '#ff0000';
+  ctx.shadowBlur = 20;
+  ctx.fillText('GAME OVER', W/2, H/2 - 80);
+
+  ctx.font = '18px Segoe UI';
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.shadowBlur = 0;
+  ctx.fillText('Score', W/2, H/2 - 20);
+
+  ctx.font = 'bold 68px Segoe UI';
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = `hsl(${frameHue},100%,65%)`;
+  ctx.shadowBlur = 16;
+  ctx.fillText(score, W/2, H/2 + 50);
+
+  ctx.font = '16px Segoe UI';
+  ctx.fillStyle = `hsl(60,100%,70%)`;
+  ctx.shadowBlur = 8;
+  ctx.fillText('BEST: ' + best, W/2, H/2 + 82);
+
+  if (score >= best && score > 0) {
+    ctx.font = 'bold 18px Segoe UI';
+    ctx.fillStyle = `hsl(50,100%,65%)`;
+    ctx.shadowColor = `hsl(50,100%,50%)`;
+    ctx.shadowBlur = 14;
+    ctx.fillText('★ NEW BEST! ★', W/2, H/2 + 112);
+  }
+
+  if (nextRunCountdownActive && nextRunCountdown > 0) {
+    ctx.font = '16px Segoe UI';
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.shadowBlur = 0;
+    ctx.fillText('NEXT RUN IN ' + Math.ceil(nextRunCountdown) + '...', W/2, H/2 + 148);
+  } else {
+    const pulse = 0.8 + 0.2 * Math.sin(Date.now() * 0.004);
+    ctx.globalAlpha = pulse;
+    ctx.font = 'bold 24px Segoe UI';
+    ctx.fillStyle = `hsl(${frameHue},100%,70%)`;
+    ctx.shadowColor = `hsl(${frameHue},100%,50%)`;
+    ctx.shadowBlur = 14;
+    ctx.fillText('TAP TO RETRY', W/2, H/2 + 148);
+  }
+
+  ctx.restore();
+}
+
+function drawPlaying() {
+  ctx.save();
+  drawShake();
+  drawBg();
+  drawCrackLines();
+  drawCatchLine();
+  drawFlavorIndicator();
+  drawTreats();
+  drawDish();
+  drawParticles();
+  drawSparkles();
+  drawPopups();
+  drawHUD();
+  ctx.restore();
+}
+
+function drawStatic() {
+  if (state === 'start') drawStart();
+  else if (state === 'gameover') drawGameOver();
+}
+
+// ── GAME OVER ──────────────────────────────────────────────────────────────────
+function endGame() {
+  state = 'gameover';
+  shakeT = 0.4; shakeAmt = 8;
+
+  // save scores
+  if (score > best) {
+    best = score;
+    localStorage.setItem('sweetSweepBest', best);
+  }
+  if (score > dailyBest) {
+    dailyBest = score;
+    localStorage.setItem(dailyBestKey, dailyBest);
+  }
+
+  // ad slot every 3rd retry
+  retryCount++;
+  if (retryCount % 3 === 0) {
+    nextRunCountdown = 5;
+    nextRunCountdownActive = true;
+  }
+
+  // crack explosion burst
+  for (let i = 0; i < 6; i++) addCrack();
+  burstParticles(W/2, H/2, 0, 30);
+}
+
+// ── INPUT ──────────────────────────────────────────────────────────────────────
+retryCount = 0;
+
+function handleInput() {
+  if (state === 'start') {
+    state = 'playing';
+    initGame();
+    lastTime = null;
+  } else if (state === 'playing') {
+    snapDish();
+  } else if (state === 'gameover') {
+    if (nextRunCountdownActive) return;
+    state = 'playing';
+    crackLines = [];
+    initGame();
+    lastTime = null;
+  }
+}
+
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); handleInput(); }, { passive: false });
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') handleInput();
+});
+
+// ── LOOP ───────────────────────────────────────────────────────────────────────
+function loop(ts) {
+  frameHue = (frameHue || 0);
+  if (state === 'playing') {
+    update(ts);
+    drawPlaying();
+  } else {
+    // animate bg hue on start/gameover too
+    frameHue = ((frameHue || 0) + 0.03) % 360;
+    bgHue = (bgHue + 0.04) % 360;
+    drawStatic();
+  }
+  requestAnimationFrame(loop);
+}
+
+// ── INIT ───────────────────────────────────────────────────────────────────────
+bgHue = 280; bgHueTarget = 280; frameHue = 0;
+retryCount = 0;
+best = parseInt(localStorage.getItem('sweetSweepBest') || '0');
+dailyBestKey = 'sweetSweepDaily_' + new Date().toDateString();
+dailyBest = parseInt(localStorage.getItem(dailyBestKey) || '0');
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
